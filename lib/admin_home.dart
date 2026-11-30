@@ -24,6 +24,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
 
   int _tabIndex = 0;
   bool _loading = true;
+  bool _loggingOut = false;
   String? _error;
 
   List<Map<String, dynamic>> _users = [];
@@ -70,6 +71,8 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         _zonas = results[5];
         _portafolio = results[6];
       });
+    } on SessionExpiredException {
+      // Handled globally by ApiService.onSessionExpired.
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
@@ -91,12 +94,21 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   }
 
   Future<void> _logout() async {
-    await widget.api.logout();
-    if (!mounted) return;
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const AuthScreen()),
-      (_) => false,
-    );
+    if (_loggingOut) return;
+    setState(() => _loggingOut = true);
+    try {
+      await widget.api.logout();
+    } finally {
+      if (mounted) {
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(
+            settings: const RouteSettings(name: '/auth'),
+            builder: (_) => AuthScreen(api: widget.api),
+          ),
+          (_) => false,
+        );
+      }
+    }
   }
 
   void _snack(String msg) {
@@ -145,10 +157,104 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
           .patchAuth('/trabajadores/$id/estado', {'estado': estado});
       _snack('Estado del trabajador actualizado a $estado');
       await _loadDashboard();
+    } on SessionExpiredException {
+      // Handled globally.
     } on ApiException catch (e) {
       _snack(e.message);
     } catch (_) {
       _snack('No se pudo actualizar el trabajador');
+    }
+  }
+
+  Future<void> _updateSolicitudEstado(int id, String estado) async {
+    try {
+      await widget.api
+          .patchAuth('/solicitudes/$id/estado', {'estado': estado});
+      _snack('Solicitud #$id actualizada a $estado');
+      await _loadDashboard();
+    } on SessionExpiredException {
+      // Handled globally.
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('No se pudo actualizar la solicitud');
+    }
+  }
+
+  Future<void> _assignTrabajadorDialog(int solicitudId) async {
+    final activos =
+        _trabajadores.where((t) => t['estado'] == 'ACTIVO').toList();
+    if (activos.isEmpty) {
+      _snack('No hay trabajadores activos para asignar');
+      return;
+    }
+    int selectedId = activos.first['id'] as int;
+    final assigned = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text('Asignar trabajador (#$solicitudId)'),
+          content: DropdownButtonFormField<int>(
+            initialValue: selectedId,
+            decoration: const InputDecoration(
+              labelText: 'Trabajador activo',
+              border: OutlineInputBorder(),
+            ),
+            items: activos
+                .map(
+                  (t) => DropdownMenuItem(
+                    value: t['id'] as int,
+                    child: Text(
+                      '${t['nombre'] ?? t['user']?['fullName'] ?? 'Trabajador'} (${t['ocupacion'] ?? ''})',
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: (v) {
+              if (v != null) setLocal(() => selectedId = v);
+            },
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Asignar'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (assigned != true) return;
+    try {
+      await widget.api.patchAuth('/solicitudes/$solicitudId/asignar', {
+        'trabajadorId': selectedId,
+      });
+      _snack('Trabajador asignado a solicitud #$solicitudId');
+      await _loadDashboard();
+    } on SessionExpiredException {
+      // Handled globally.
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('No se pudo asignar el trabajador');
+    }
+  }
+
+  Future<void> _updateIncidenteEstado(int id, String estado) async {
+    try {
+      await widget.api
+          .patchAuth('/reporte-incidente/$id', {'estado': estado});
+      _snack('Incidente #$id marcado como $estado');
+      await _loadDashboard();
+    } on SessionExpiredException {
+      // Handled globally.
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('No se pudo actualizar el incidente');
     }
   }
 
@@ -424,7 +530,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
           ),
           IconButton(
             tooltip: 'Cerrar sesión',
-            onPressed: _logout,
+            onPressed: _loggingOut ? null : _logout,
             icon: const Icon(Icons.logout),
           ),
         ],
@@ -1177,48 +1283,146 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   }
 
   Widget _solicitudCard(Map<String, dynamic> s) {
-    final id = s['id'];
-    final estado = s['estado']?.toString() ?? '';
+    final id = s['id'] as int;
+    final estado = s['estado']?.toString() ?? 'Pendiente';
+    final lower = estado.toLowerCase();
     final desc = s['descripcion']?.toString() ?? 'Sin descripción';
+    final isClosed = lower == 'completada' || lower == 'cancelada';
+
     return Card(
       color: _navyCard,
       margin: const EdgeInsets.only(bottom: 10),
-      child: ListTile(
-        title: Text(
-          'Solicitud #$id',
-          style: const TextStyle(
-              color: Colors.white, fontWeight: FontWeight.bold),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Solicitud #$id',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15.5,
+                    ),
+                  ),
+                ),
+                _chip(estado.toUpperCase(), _blue),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(desc, style: const TextStyle(color: Colors.white70)),
+            if (!isClosed) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => _assignTrabajadorDialog(id),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: _orange,
+                        side: const BorderSide(color: _orange),
+                      ),
+                      child: const Text('Asignar'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: () =>
+                          _updateSolicitudEstado(id, 'Completada'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF10B981),
+                        foregroundColor: Colors.white,
+                      ),
+                      child: const Text('Completar'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
         ),
-        subtitle: Text(
-          desc,
-          style: const TextStyle(color: Colors.white70),
-        ),
-        trailing: _chip(estado.toUpperCase(), _blue),
       ),
     );
   }
 
   Widget _incidenteCard(Map<String, dynamic> inc) {
-    final id = inc['id'];
-    final estado = inc['estado']?.toString() ?? '';
+    final id = inc['id'] as int;
+    final estado = inc['estado']?.toString() ?? 'Abierto';
+    final lower = estado.toLowerCase();
     final desc = inc['descripcion']?.toString() ??
         inc['motivo']?.toString() ??
         'Sin detalle';
+    final isResolved = lower == 'resuelto';
+
     return Card(
       color: _navyCard,
       margin: const EdgeInsets.only(bottom: 10),
-      child: ListTile(
-        leading: const Icon(Icons.report_problem, color: _orange),
-        title: Text(
-          'Incidente #$id',
-          style: const TextStyle(
-              color: Colors.white, fontWeight: FontWeight.bold),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.report_problem, color: _orange, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Incidente #$id',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15.5,
+                    ),
+                  ),
+                ),
+                _chip(
+                  estado.toUpperCase(),
+                  isResolved ? const Color(0xFF34D399) : _orange,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(desc, style: const TextStyle(color: Colors.white70)),
+            if (!isResolved) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  if (lower != 'en revisión') ...[
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () =>
+                            _updateIncidenteEstado(id, 'En revisión'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _orange,
+                          side: const BorderSide(color: _orange),
+                        ),
+                        child: const Text('En revisión'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: () => _updateIncidenteEstado(id, 'Resuelto'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF10B981),
+                        foregroundColor: Colors.white,
+                      ),
+                      child: const Text('Resolver'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
         ),
-        subtitle: Text(
-          desc,
-          style: const TextStyle(color: Colors.white70),
-        ),
-        trailing: _chip(estado.toUpperCase(), _orange),
       ),
     );
   }

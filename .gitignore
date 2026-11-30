@@ -46,3 +46,12 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Web preview & HTML files (keep GitHub Flutter-only)
+web/
+*.html
+
+# Local environment, backups & AI Studio metadata
+.env
+*.zip
+.aistudio/

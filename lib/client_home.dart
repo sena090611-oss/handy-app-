@@ -25,6 +25,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
 
   int _tabIndex = 0;
   bool _loading = true;
+  bool _loggingOut = false;
   String _searchQuery = '';
   String? _selectedOficio;
   int? _selectedMunicipioId;
@@ -100,6 +101,8 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
         _trabajadores = trabList;
         _unreadCount = unread;
       });
+    } on SessionExpiredException {
+      // Handled globally by ApiService.onSessionExpired.
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -108,6 +111,8 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
   Future<dynamic> _safeGet(String path) async {
     try {
       return await widget.api.getAuth(path);
+    } on SessionExpiredException {
+      rethrow;
     } catch (_) {
       return null;
     }
@@ -133,12 +138,21 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
   }
 
   Future<void> _logout() async {
-    await widget.api.logout();
-    if (!mounted) return;
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const AuthScreen()),
-      (_) => false,
-    );
+    if (_loggingOut) return;
+    setState(() => _loggingOut = true);
+    try {
+      await widget.api.logout();
+    } finally {
+      if (mounted) {
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(
+            settings: const RouteSettings(name: '/auth'),
+            builder: (_) => AuthScreen(api: widget.api),
+          ),
+          (_) => false,
+        );
+      }
+    }
   }
 
   void _snack(String msg) {
@@ -207,6 +221,12 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
   Future<void> _showNotifications() async {
     final raw = await _safeGet('/notificaciones');
     final items = _extractList(raw);
+    if (_unreadCount > 0) {
+      setState(() => _unreadCount = 0);
+      try {
+        await widget.api.patchAuth('/notificaciones/leer-todas', {});
+      } catch (_) {}
+    }
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -247,75 +267,217 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
     );
   }
 
-  Future<void> _showNewSolicitudDialog() async {
-    final descCtrl = TextEditingController();
-    final dirCtrl = TextEditingController();
-    final created = await showDialog<bool>(
+  Future<void> _showWorkerDetailSheet(Map<String, dynamic> t) async {
+    final name = t['nombre']?.toString() ??
+        t['user']?['fullName']?.toString() ??
+        'Trabajador';
+    final ocupacion = t['ocupacion']?.toString() ?? 'Servicios generales';
+    final rating = t['calificacionPromedio']?.toString() ?? '5.0';
+    final workerId = t['id'] as int?;
+
+    final shouldBook = await showModalBottomSheet<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: _navyCard,
-        title: const Text(
-          'Nueva solicitud',
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-        ),
-        content: Column(
+      backgroundColor: _navyCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TextField(
-              controller: descCtrl,
-              maxLines: 3,
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                labelText: '¿Qué necesitas?',
-                labelStyle: const TextStyle(color: Colors.white70),
-                hintText: 'Ej. Reparar fuga en el lavaplatos',
-                hintStyle: const TextStyle(color: Colors.white38),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Colors.white30),
+            Row(
+              children: [
+                CircleAvatar(
+                  radius: 28,
+                  backgroundColor: _orange.withValues(alpha: 0.2),
+                  child: Text(
+                    _emojiForOficio(ocupacion),
+                    style: const TextStyle(fontSize: 24),
+                  ),
                 ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: _blue),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        ocupacion,
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
+                Row(
+                  children: [
+                    const Icon(Icons.star, color: _orange, size: 18),
+                    const SizedBox(width: 4),
+                    Text(
+                      rating,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: dirCtrl,
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                labelText: 'Dirección',
-                labelStyle: const TextStyle(color: Colors.white70),
-                hintText: 'Ej. Calle 25 # 10-15',
-                hintStyle: const TextStyle(color: Colors.white38),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Colors.white30),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: _blue),
-                ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: FilledButton.styleFrom(
+                backgroundColor: _orange,
+                foregroundColor: _navy,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+              icon: const Icon(Icons.add_task),
+              label: Text(
+                'Solicitar servicio a ${name.split(' ').first}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancelar',
-                style: TextStyle(color: Colors.white70)),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(
-              backgroundColor: _orange,
-              foregroundColor: _navy,
+      ),
+    );
+    if (shouldBook == true && mounted) {
+      await _showNewSolicitudDialog(
+        prefillOficio: ocupacion,
+        trabajadorId: workerId,
+        trabajadorNombre: name,
+      );
+    }
+  }
+
+  Future<void> _showNewSolicitudDialog({
+    String? prefillOficio,
+    int? trabajadorId,
+    String? trabajadorNombre,
+  }) async {
+    final descCtrl = TextEditingController();
+    final dirCtrl = TextEditingController();
+    final oficioNames = _oficios
+        .map((o) => o['nombreOficio']?.toString() ?? '')
+        .where((s) => s.isNotEmpty)
+        .toList();
+    String? chosenOficio = prefillOficio ??
+        _selectedOficio ??
+        (oficioNames.isNotEmpty ? oficioNames.first : null);
+    if (chosenOficio != null && !oficioNames.contains(chosenOficio)) {
+      oficioNames.insert(0, chosenOficio);
+    }
+
+    final created = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          backgroundColor: _navyCard,
+          title: Text(
+            trabajadorNombre != null
+                ? 'Solicitar a ${trabajadorNombre.split(' ').first}'
+                : 'Nueva solicitud',
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
             ),
-            child: const Text('Enviar'),
           ),
-        ],
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (oficioNames.isNotEmpty) ...[
+                  DropdownButtonFormField<String>(
+                    initialValue: chosenOficio,
+                    dropdownColor: _navy,
+                    style: const TextStyle(color: Colors.white),
+                    decoration: InputDecoration(
+                      labelText: 'Oficio',
+                      labelStyle: const TextStyle(color: Colors.white70),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: const BorderSide(color: Colors.white30),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: const BorderSide(color: _blue),
+                      ),
+                    ),
+                    items: oficioNames
+                        .map((o) => DropdownMenuItem(value: o, child: Text(o)))
+                        .toList(),
+                    onChanged: (v) => setLocal(() => chosenOficio = v),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                TextField(
+                  controller: descCtrl,
+                  maxLines: 3,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: InputDecoration(
+                    labelText: '¿Qué necesitas?',
+                    labelStyle: const TextStyle(color: Colors.white70),
+                    hintText: 'Ej. Reparar fuga en el lavaplatos',
+                    hintStyle: const TextStyle(color: Colors.white38),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: Colors.white30),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: _blue),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: dirCtrl,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: InputDecoration(
+                    labelText: 'Dirección',
+                    labelStyle: const TextStyle(color: Colors.white70),
+                    hintText: 'Ej. Calle 25 # 10-15',
+                    hintStyle: const TextStyle(color: Colors.white38),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: Colors.white30),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: _blue),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text(
+                'Cancelar',
+                style: TextStyle(color: Colors.white70),
+              ),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: FilledButton.styleFrom(
+                backgroundColor: _orange,
+                foregroundColor: _navy,
+              ),
+              child: const Text('Enviar'),
+            ),
+          ],
+        ),
       ),
     );
     final desc = descCtrl.text.trim();
@@ -328,14 +490,199 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
       await widget.api.postAuth('/solicitudes', {
         'descripcion': desc,
         if (dir.isNotEmpty) 'direccion': dir,
+        'oficio': ?chosenOficio,
+        'trabajadorId': ?trabajadorId,
         if (_selectedMunicipioId != null) 'id_municipio': _selectedMunicipioId,
       });
       _snack('Solicitud creada correctamente');
       await _loadData();
+    } on SessionExpiredException {
+      // Handled globally.
     } on ApiException catch (e) {
       _snack(e.message);
     } catch (_) {
       _snack('No se pudo crear la solicitud');
+    }
+  }
+
+  Future<void> _cancelSolicitud(int id) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _navyCard,
+        title: const Text(
+          'Cancelar solicitud',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: const Text(
+          '¿Seguro que deseas cancelar esta solicitud?',
+          style: TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('No', style: TextStyle(color: Colors.white70)),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            child: const Text('Sí, cancelar'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    try {
+      await widget.api
+          .patchAuth('/solicitudes/$id/estado', {'estado': 'Cancelada'});
+      _snack('Solicitud cancelada');
+      await _loadData();
+    } on SessionExpiredException {
+      // Handled globally.
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('No se pudo cancelar la solicitud');
+    }
+  }
+
+  Future<void> _rateSolicitud(int id) async {
+    var stars = 5;
+    final commentCtrl = TextEditingController();
+    final sent = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          backgroundColor: _navyCard,
+          title: const Text(
+            'Calificar servicio',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: List.generate(
+                  5,
+                  (idx) => IconButton(
+                    onPressed: () => setLocal(() => stars = idx + 1),
+                    icon: Icon(
+                      idx < stars ? Icons.star : Icons.star_border,
+                      color: _orange,
+                      size: 30,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: commentCtrl,
+                maxLines: 2,
+                style: const TextStyle(color: Colors.white),
+                decoration: InputDecoration(
+                  labelText: 'Comentario (opcional)',
+                  labelStyle: const TextStyle(color: Colors.white70),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: Colors.white30),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar', style: TextStyle(color: Colors.white70)),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: FilledButton.styleFrom(
+                backgroundColor: _orange,
+                foregroundColor: _navy,
+              ),
+              child: const Text('Enviar'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final comment = commentCtrl.text.trim();
+    commentCtrl.dispose();
+    if (sent != true) return;
+    try {
+      await widget.api.postAuth('/calificaciones', {
+        'solicitudId': id,
+        'puntuacion': stars,
+        if (comment.isNotEmpty) 'comentario': comment,
+      });
+      _snack('¡Gracias por tu calificación de $stars ★!');
+      await _loadData();
+    } on SessionExpiredException {
+      // Handled globally.
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('No se pudo enviar la calificación');
+    }
+  }
+
+  Future<void> _reportIncidente(int solicitudId) async {
+    final ctrl = TextEditingController();
+    final sent = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _navyCard,
+        title: const Text(
+          'Reportar incidente',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: ctrl,
+          maxLines: 3,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(
+            labelText: 'Describe el inconveniente',
+            labelStyle: const TextStyle(color: Colors.white70),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: Colors.white30),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar', style: TextStyle(color: Colors.white70)),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: _orange,
+              foregroundColor: _navy,
+            ),
+            child: const Text('Reportar'),
+          ),
+        ],
+      ),
+    );
+    final desc = ctrl.text.trim();
+    ctrl.dispose();
+    if (sent != true || desc.isEmpty) return;
+    try {
+      await widget.api.postAuth('/reporte-incidente', {
+        'solicitudId': solicitudId,
+        'descripcion': desc,
+        'motivo': desc,
+      });
+      _snack('Incidente reportado al equipo de soporte');
+    } on SessionExpiredException {
+      // Handled globally.
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('No se pudo reportar el incidente');
     }
   }
 
@@ -464,12 +811,16 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
                                   const Text('📍',
                                       style: TextStyle(fontSize: 13)),
                                   const SizedBox(width: 6),
-                                  Text(
-                                    '$_selectedMunicipioName, Córdoba',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
+                                  Flexible(
+                                    child: Text(
+                                      '$_selectedMunicipioName, Córdoba',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(width: 4),
@@ -744,12 +1095,16 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
-                      'Trabajadores recomendados',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
+                    const Expanded(
+                      child: Text(
+                        'Trabajadores recomendados',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                     TextButton(
@@ -812,6 +1167,7 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
       margin: const EdgeInsets.only(bottom: 10),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: ListTile(
+        onTap: () => _showWorkerDetailSheet(t),
         leading: CircleAvatar(
           backgroundColor: _orange.withValues(alpha: 0.2),
           child: Text(_emojiForOficio(ocupacion)),
@@ -929,20 +1285,96 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
                     itemCount: _solicitudes.length,
                     itemBuilder: (_, i) {
                       final s = _solicitudes[i];
+                      final id = s['id'] as int?;
+                      final estado = s['estado']?.toString() ?? 'Pendiente';
+                      final lowerEstado = estado.toLowerCase();
+                      final isActive =
+                          lowerEstado != 'cancelada' && lowerEstado != 'completada';
+                      final isCompleted = lowerEstado == 'completada';
+                      final dir = s['direccion']?.toString() ?? '';
+
                       return Card(
                         color: _navyCard,
                         margin: const EdgeInsets.only(bottom: 10),
-                        child: ListTile(
-                          title: Text(
-                            s['descripcion']?.toString() ?? 'Solicitud',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          subtitle: Text(
-                            'Estado: ${s['estado'] ?? 'Pendiente'}',
-                            style: const TextStyle(color: _orange),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                s['descripcion']?.toString() ?? 'Solicitud',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              if (dir.isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  '📍 $dir',
+                                  style: const TextStyle(
+                                    color: Colors.white60,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 6),
+                              Text(
+                                'Estado: $estado',
+                                style: const TextStyle(
+                                  color: _orange,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              if (id != null && (isActive || isCompleted)) ...[
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    if (isCompleted)
+                                      Expanded(
+                                        child: FilledButton.icon(
+                                          onPressed: () => _rateSolicitud(id),
+                                          style: FilledButton.styleFrom(
+                                            backgroundColor: _orange,
+                                            foregroundColor: _navy,
+                                          ),
+                                          icon: const Icon(Icons.star, size: 17),
+                                          label: const Text('Calificar'),
+                                        ),
+                                      ),
+                                    if (isActive) ...[
+                                      Expanded(
+                                        child: OutlinedButton(
+                                          onPressed: () => _cancelSolicitud(id),
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor: Colors.redAccent,
+                                            side: const BorderSide(
+                                              color: Colors.redAccent,
+                                            ),
+                                          ),
+                                          child: const Text('Cancelar'),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: OutlinedButton(
+                                          onPressed: () => _reportIncidente(id),
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor: _orange,
+                                            side: const BorderSide(color: _orange),
+                                          ),
+                                          child: const Text('Incidente'),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       );
@@ -1003,14 +1435,14 @@ class _ClientHomeScreenState extends State<ClientHomeScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: _logout,
+                    onPressed: _loggingOut ? null : _logout,
                     style: OutlinedButton.styleFrom(
                       foregroundColor: _orange,
                       side: const BorderSide(color: _orange),
                       padding: const EdgeInsets.symmetric(vertical: 12),
                     ),
                     icon: const Icon(Icons.logout),
-                    label: const Text('Cerrar sesión'),
+                    label: Text(_loggingOut ? 'Cerrando sesión...' : 'Cerrar sesión'),
                   ),
                 ),
               ],

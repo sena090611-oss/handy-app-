@@ -1,203 +1,217 @@
-import 'dart:convert';
-
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:http/http.dart' as http;
 
 import 'admin_home.dart';
+import 'api_service.dart';
 import 'client_home.dart';
+import 'demo_http_client.dart';
+import 'preview_shell.dart';
+import 'worker_home.dart';
+
+export 'api_service.dart';
 
 void main() {
   runApp(const HandyApp());
 }
 
-class ApiService {
-  static const baseUrl = 'http://10.3.83.188:3001';
-  static const _timeout = Duration(seconds: 8);
-  final _storage = const FlutterSecureStorage();
+class HandyApp extends StatefulWidget {
+  final ApiService? api;
+  final bool? enablePreviewFrame;
 
-  Future<void> saveTokens(String accessToken, String refreshToken) async {
-    await _storage.write(key: 'access_token', value: accessToken);
-    await _storage.write(key: 'refresh_token', value: refreshToken);
-  }
-
-  Future<void> logout() async {
-    final refreshToken = await _storage.read(key: 'refresh_token');
-    if (refreshToken != null) {
-      await http
-          .post(
-            Uri.parse('$baseUrl/auth/logout'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'refreshToken': refreshToken}),
-          )
-          .timeout(_timeout);
-    }
-    await _storage.deleteAll();
-  }
-
-  Future<Map<String, dynamic>> login(String email, String password) async {
-    final response = await http
-        .post(
-          Uri.parse('$baseUrl/auth/login'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'email': email, 'password': password}),
-        )
-        .timeout(_timeout);
-    return _decode(response);
-  }
-
-  Future<Map<String, dynamic>> register({
-    required String email,
-    required String password,
-    required String nombre,
-    required int municipioId,
-    required String role,
-  }) async {
-    final response = await http
-        .post(
-          Uri.parse('$baseUrl/auth/register'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'email': email,
-            'password': password,
-            'nombre': nombre,
-            'fullName': nombre,
-            'id_municipio': municipioId,
-            'role': role,
-          }),
-        )
-        .timeout(_timeout);
-    return _decode(response);
-  }
-
-  Future<List<Map<String, dynamic>>> municipios() async {
-    final response =
-        await http.get(Uri.parse('$baseUrl/municipio')).timeout(_timeout);
-    if (response.statusCode >= 400) {
-      throw ApiException('No se pudieron cargar los municipios');
-    }
-    final decoded = jsonDecode(response.body);
-    return (decoded as List)
-        .map((item) => (item as Map).cast<String, dynamic>())
-        .toList();
-  }
-
-  Future<Map<String, dynamic>> profile() async {
-    final accessToken = await _storage.read(key: 'access_token');
-    final response = await http
-        .get(
-          Uri.parse('$baseUrl/auth/profile'),
-          headers: {
-            'Authorization': 'Bearer $accessToken',
-            'Content-Type': 'application/json',
-          },
-        )
-        .timeout(_timeout);
-    return _decode(response);
-  }
-
-  Future<Map<String, String>> _authHeaders() async {
-    final accessToken = await _storage.read(key: 'access_token');
-    return {
-      'Authorization': 'Bearer $accessToken',
-      'Content-Type': 'application/json',
-    };
-  }
-
-  Future<dynamic> getAuth(String path) async {
-    final response = await http
-        .get(Uri.parse('$baseUrl$path'), headers: await _authHeaders())
-        .timeout(_timeout);
-    return _decodeAny(response);
-  }
-
-  Future<dynamic> postAuth(String path, Map<String, dynamic> body) async {
-    final response = await http
-        .post(
-          Uri.parse('$baseUrl$path'),
-          headers: await _authHeaders(),
-          body: jsonEncode(body),
-        )
-        .timeout(_timeout);
-    return _decodeAny(response);
-  }
-
-  Future<dynamic> patchAuth(String path, Map<String, dynamic> body) async {
-    final response = await http
-        .patch(
-          Uri.parse('$baseUrl$path'),
-          headers: await _authHeaders(),
-          body: jsonEncode(body),
-        )
-        .timeout(_timeout);
-    return _decodeAny(response);
-  }
-
-  Future<void> deleteAuth(String path) async {
-    final response = await http
-        .delete(Uri.parse('$baseUrl$path'), headers: await _authHeaders())
-        .timeout(_timeout);
-    _decodeAny(response);
-  }
-
-  dynamic _decodeAny(http.Response response) {
-    final decoded =
-        response.body.isEmpty ? null : jsonDecode(response.body);
-    if (response.statusCode >= 400) {
-      final msg = decoded is Map
-          ? decoded['message']?.toString() ?? 'Error del servidor'
-          : 'Error del servidor';
-      throw ApiException(msg);
-    }
-    return decoded;
-  }
-
-  Map<String, dynamic> _decode(http.Response response) {
-    final body = response.body.isEmpty
-        ? <String, dynamic>{}
-        : jsonDecode(response.body) as Map<String, dynamic>;
-    if (response.statusCode >= 400) {
-      throw ApiException(body['message']?.toString() ?? 'Error del servidor');
-    }
-    return body;
-  }
-}
-
-class ApiException implements Exception {
-  final String message;
-  ApiException(this.message);
+  const HandyApp({super.key, this.api, this.enablePreviewFrame});
 
   @override
-  String toString() => message;
+  State<HandyApp> createState() => _HandyAppState();
 }
 
-class HandyApp extends StatelessWidget {
-  const HandyApp({super.key});
+class _HandyAppState extends State<HandyApp> {
+  final _navigatorKey = GlobalKey<NavigatorState>();
+  final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+  late final bool _previewMode;
+  late final ApiService _api;
+  late final bool _ownsApi;
+  DemoHttpClient? _demoClient;
+  PreviewView _previewView = PreviewView.auth;
+  bool _handlingSessionExpired = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownsApi = widget.api == null;
+    _previewMode = widget.enablePreviewFrame ??
+        (kIsWeb && !ApiService.hasConfiguredEnvUrl && widget.api == null);
+    if (widget.api != null) {
+      _api = widget.api!;
+    } else if (_previewMode) {
+      _demoClient = DemoHttpClient();
+      _api = ApiService(
+        baseUrl: 'https://preview.handy.co',
+        client: _demoClient,
+        storage: InMemoryTokenStorage(),
+      );
+    } else {
+      _api = ApiService();
+    }
+    _api.onSessionExpired = _handleSessionExpired;
+  }
+
+  void _handleSessionExpired() {
+    if (_handlingSessionExpired) return;
+    _handlingSessionExpired = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _previewMode) {
+        setState(() => _previewView = PreviewView.auth);
+      }
+      _navigatorKey.currentState?.pushAndRemoveUntil(
+        MaterialPageRoute(
+          settings: const RouteSettings(name: '/auth'),
+          builder: (_) => AuthScreen(api: _api),
+        ),
+        (_) => false,
+      );
+      _messengerKey.currentState?.showSnackBar(
+        const SnackBar(
+          content: Text('Tu sesión ha expirado. Inicia sesión nuevamente.'),
+        ),
+      );
+      _handlingSessionExpired = false;
+    });
+  }
+
+  Future<void> _switchPreviewView(PreviewView target) async {
+    final demo = _demoClient;
+    if (!_previewMode || demo == null) return;
+    setState(() => _previewView = target);
+
+    if (target == PreviewView.auth) {
+      await _api.logout();
+      _navigatorKey.currentState?.pushAndRemoveUntil(
+        MaterialPageRoute(
+          settings: const RouteSettings(name: '/auth'),
+          builder: (_) => AuthScreen(api: _api),
+        ),
+        (_) => false,
+      );
+      return;
+    }
+
+    final role = switch (target) {
+      PreviewView.client => 'cliente',
+      PreviewView.worker => 'trabajador',
+      PreviewView.admin => 'admin',
+      PreviewView.auth => 'cliente',
+    };
+    final session = demo.issueSessionForRole(role);
+    await _api.saveTokens(
+      session['token'] as String,
+      session['refreshToken'] as String,
+    );
+    final user = (session['user'] as Map).cast<String, dynamic>();
+    final routeName = switch (target) {
+      PreviewView.client => '/client',
+      PreviewView.worker => '/worker',
+      PreviewView.admin => '/admin',
+      PreviewView.auth => '/auth',
+    };
+
+    _navigatorKey.currentState?.pushAndRemoveUntil(
+      MaterialPageRoute(
+        settings: RouteSettings(name: routeName),
+        builder: (_) => switch (target) {
+          PreviewView.admin => AdminHomeScreen(user: user, api: _api),
+          PreviewView.worker => WorkerHomeScreen(user: user, api: _api),
+          PreviewView.client => ClientHomeScreen(user: user, api: _api),
+          PreviewView.auth => AuthScreen(api: _api),
+        },
+      ),
+      (_) => false,
+    );
+  }
+
+  void _syncPreviewFromRoute(Route<dynamic>? route) {
+    if (!_previewMode || !mounted) return;
+    final name = route?.settings.name;
+    final next = switch (name) {
+      '/client' => PreviewView.client,
+      '/worker' => PreviewView.worker,
+      '/admin' => PreviewView.admin,
+      '/auth' => PreviewView.auth,
+      _ => null,
+    };
+    if (next != null && next != _previewView) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _previewView != next) {
+          setState(() => _previewView = next);
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_api.onSessionExpired == _handleSessionExpired) {
+      _api.onSessionExpired = null;
+    }
+    if (_ownsApi) {
+      _api.dispose();
+    }
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
+      scaffoldMessengerKey: _messengerKey,
+      navigatorObservers: [
+        if (_previewMode) _PreviewRouteObserver(_syncPreviewFromRoute),
+      ],
       title: 'Handy',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2563EB)),
         useMaterial3: true,
       ),
-      home: const AuthScreen(),
+      builder: _previewMode
+          ? (context, child) => PreviewFrameShell(
+                activeView: _previewView,
+                onSelectView: _switchPreviewView,
+                child: child ?? const SizedBox.shrink(),
+              )
+          : null,
+      home: AuthScreen(api: _api),
     );
   }
 }
 
+class _PreviewRouteObserver extends NavigatorObserver {
+  final ValueChanged<Route<dynamic>?> onActiveRoute;
+
+  _PreviewRouteObserver(this.onActiveRoute);
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    onActiveRoute(route);
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    onActiveRoute(newRoute);
+  }
+}
+
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  final ApiService? api;
+
+  const AuthScreen({super.key, this.api});
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
 class _AuthScreenState extends State<AuthScreen> {
-  final _api = ApiService();
-  final _storage = const FlutterSecureStorage();
+  late final ApiService _api;
+  late final bool _ownsApi;
   final _loginForm = GlobalKey<FormState>();
   final _registerForm = GlobalKey<FormState>();
   final _loginEmailController = TextController();
@@ -216,12 +230,14 @@ class _AuthScreenState extends State<AuthScreen> {
   @override
   void initState() {
     super.initState();
+    _ownsApi = widget.api == null;
+    _api = widget.api ?? ApiService();
     _checkSession();
   }
 
   Future<void> _checkSession() async {
-    final token = await _storage.read(key: 'access_token');
-    if (token != null && mounted) {
+    final hasSession = await _api.hasSession();
+    if (hasSession && mounted) {
       await _openProfile(showSpinner: false);
     }
   }
@@ -231,19 +247,35 @@ class _AuthScreenState extends State<AuthScreen> {
     try {
       final result = await _api.profile();
       if (!mounted) return;
-      final user = result['user'] as Map<String, dynamic>;
-      final role = user['role']?.toString();
+      final user = result['user'];
+      if (user is! Map) {
+        throw ApiException('Perfil de usuario inválido');
+      }
+      final userMap = user.cast<String, dynamic>();
+      final role = userMap['role']?.toString();
+      final routeName = role == 'admin'
+          ? '/admin'
+          : role == 'cliente'
+              ? '/client'
+              : role == 'trabajador'
+                  ? '/worker'
+                  : '/profile';
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(
+          settings: RouteSettings(name: routeName),
           builder: (_) => role == 'admin'
-              ? AdminHomeScreen(user: user, api: _api)
+              ? AdminHomeScreen(user: userMap, api: _api)
               : role == 'cliente'
-                  ? ClientHomeScreen(user: user, api: _api)
-                  : ProfileScreen(user: user, api: _api),
+                  ? ClientHomeScreen(user: userMap, api: _api)
+                  : role == 'trabajador'
+                      ? WorkerHomeScreen(user: userMap, api: _api)
+                      : ProfileScreen(user: userMap, api: _api),
         ),
       );
-    } on ApiException catch (_) {
-      await _storage.deleteAll();
+    } on SessionExpiredException {
+      // Tokens already cleared by ApiService.
+    } on ApiException {
+      await _api.logout();
     } catch (_) {
       if (showSpinner) _showMessage('No se pudo conectar con el servidor');
     } finally {
@@ -274,10 +306,15 @@ class _AuthScreenState extends State<AuthScreen> {
         _loginEmailController.text.trim(),
         _loginPasswordController.text,
       );
-      await _api.saveTokens(
-        result['token'] as String,
-        result['refreshToken'] as String,
-      );
+      final token = (result['token'] ?? result['accessToken'])?.toString();
+      final refreshToken = result['refreshToken']?.toString();
+      if (token == null ||
+          token.isEmpty ||
+          refreshToken == null ||
+          refreshToken.isEmpty) {
+        throw ApiException('Respuesta de autenticación incompleta');
+      }
+      await _api.saveTokens(token, refreshToken);
       await _openProfile();
     } on ApiException catch (error) {
       _showMessage(error.message);
@@ -330,6 +367,9 @@ class _AuthScreenState extends State<AuthScreen> {
     _registerEmailController.dispose();
     _registerPasswordController.dispose();
     _nameController.dispose();
+    if (_ownsApi) {
+      _api.dispose();
+    }
     super.dispose();
   }
 
@@ -400,12 +440,16 @@ class _AuthScreenState extends State<AuthScreen> {
                                         size: 18,
                                       ),
                                       SizedBox(width: 6),
-                                      Text(
-                                        '30 municipios de Córdoba',
-                                        style: TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w600,
+                                      Flexible(
+                                        child: Text(
+                                          '30 municipios de Córdoba',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w600,
+                                          ),
                                         ),
                                       ),
                                     ],
@@ -907,19 +951,35 @@ class _AuthScreenState extends State<AuthScreen> {
 
 class TextController extends TextEditingController {}
 
-class ProfileScreen extends StatelessWidget {
+class ProfileScreen extends StatefulWidget {
   final Map<String, dynamic> user;
   final ApiService api;
 
   const ProfileScreen({super.key, required this.user, required this.api});
 
-  Future<void> _logout(BuildContext context) async {
-    await api.logout();
-    if (!context.mounted) return;
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const AuthScreen()),
-      (_) => false,
-    );
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  bool _loggingOut = false;
+
+  Future<void> _logout() async {
+    if (_loggingOut) return;
+    setState(() => _loggingOut = true);
+    try {
+      await widget.api.logout();
+    } finally {
+      if (mounted) {
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(
+            settings: const RouteSettings(name: '/auth'),
+            builder: (_) => AuthScreen(api: widget.api),
+          ),
+          (_) => false,
+        );
+      }
+    }
   }
 
   @override
@@ -930,7 +990,7 @@ class ProfileScreen extends StatelessWidget {
         actions: [
           IconButton(
             tooltip: 'Cerrar sesión',
-            onPressed: () => _logout(context),
+            onPressed: _loggingOut ? null : _logout,
             icon: const Icon(Icons.logout),
           ),
         ],
@@ -949,15 +1009,15 @@ class ProfileScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  user['fullName']?.toString() ??
-                      user['nombre']?.toString() ??
+                  widget.user['fullName']?.toString() ??
+                      widget.user['nombre']?.toString() ??
                       'Usuario',
                   style: Theme.of(context).textTheme.titleLarge,
                 ),
                 const SizedBox(height: 8),
-                Text(user['email']?.toString() ?? ''),
+                Text(widget.user['email']?.toString() ?? ''),
                 const SizedBox(height: 8),
-                Chip(label: Text(user['role']?.toString() ?? '')),
+                Chip(label: Text(widget.user['role']?.toString() ?? '')),
               ],
             ),
           ),
